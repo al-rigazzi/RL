@@ -19,6 +19,14 @@ from megatron.bridge import AutoBridge
 
 from nemo_rl.models.policy import MegatronConfig
 
+try:
+    from nemo_rl.models.megatron import qwen35_bridge_patch  # noqa: F401
+except ImportError:
+    # Older containers do not have the Qwen 3.5 HF class. Keep Qwen 3 runs on
+    # those images working; Qwen 3.5 imports will fail later if the bridge is
+    # actually needed and unavailable.
+    pass
+
 
 def import_model_from_hf_name(
     hf_model_name: str,

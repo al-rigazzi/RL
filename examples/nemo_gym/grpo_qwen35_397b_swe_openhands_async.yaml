@@ -1,0 +1,51 @@
+# Qwen 3.5 SWE variant of grpo_qwen3_235b_swe_openhands_async.yaml.
+#
+# Keep the Qwen 3 recipe unchanged and switch models by selecting this recipe:
+#   RECIPE=$PWD/examples/nemo_gym/grpo_qwen35_397b_swe_openhands_async.yaml
+#
+# Operator-specific paths are intentionally supplied through the launcher
+# environment, not this recipe. Set HF_CKPT_PATH to a local Qwen 3.5 checkpoint
+# snapshot and set CONTAINER_IMAGE_PATH, NRL_MEGATRON_CHECKPOINT_DIR, data paths,
+# and SIF directory in the launch command.
+
+defaults: grpo_qwen3_235b_swe_openhands_async.yaml
+
+policy:
+  # model_name/tokenizer.name are inherited from the base recipe and resolve from
+  # HF_CKPT_PATH, which the launcher mounts into the container.
+
+  # Known-good smoke setting for this Qwen 3.5 profile. Larger contexts should be
+  # validated separately because 48k reached training but OOMed during refit.
+  max_total_sequence_length: 32768
+  make_sequence_length_divisible_by: ${policy.megatron_cfg.tensor_model_parallel_size}
+
+  megatron_cfg:
+    context_parallel_size: 1
+    apply_rope_fusion: false
+    env_vars:
+      NEMO_RL_QWEN35_PATCH_GDN_CU_SEQLENS: "1"
+      NEMO_RL_QWEN35_FORCE_TORCH_GDN: "1"
+
+  sequence_packing:
+    enabled: false
+
+  generation:
+    max_new_tokens: ${policy.max_total_sequence_length}
+    vllm_cfg:
+      gpu_memory_utilization: 0.55
+      max_model_len: ${policy.max_total_sequence_length}
+      truncate_prompt_tokens: ${policy.max_total_sequence_length}
+      env_vars:
+        PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:False"
+        NEMO_RL_QWEN35_ALLOW_NON_MONOTONIC_PREFIX: "1"
+      http_server_serving_chat_kwargs:
+        enable_auto_tools: true
+        tool_parser: qwen3_xml
+        reasoning_parser: qwen3
+        reasoning_parser_plugin: null
+
+env:
+  nemo_gym:
+    allow_noncontiguous_message_tokens: true
+    diagnose_noncontiguous_message_tokens: false
+    noncontiguous_message_diagnostic_window: 48

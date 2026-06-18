@@ -15,6 +15,7 @@
 import asyncio
 import copy
 import gc
+import logging
 import threading
 import time
 import uuid
@@ -37,12 +38,97 @@ from nemo_rl.models.generation.interfaces import (
 from nemo_rl.models.generation.vllm.utils import format_prompt_for_vllm_generation
 from nemo_rl.models.generation.vllm.vllm_worker import BaseVllmGenerationWorker
 
+logger = logging.getLogger(__name__)
+
+
+def _qwen35_allow_prefix_fallback() -> bool:
+    return os.environ.get(
+        "NEMO_RL_QWEN35_ALLOW_NON_MONOTONIC_PREFIX", "0"
+    ).lower() not in {"0", "false", "no", "off"}
+
+
+def _first_token_mismatch(left: list[int], right: list[int]) -> Optional[int]:
+    compare_len = min(len(left), len(right))
+    for idx in range(compare_len):
+        if left[idx] != right[idx]:
+            return idx
+    if len(left) != len(right):
+        return compare_len
+    return None
+
+
+def _find_nth_token_from_end(token_ids: list[int], token_id: int, n: int) -> int:
+    if n <= 0:
+        return -1
+    seen = 0
+    for idx in reversed(range(len(token_ids))):
+        if token_ids[idx] == token_id:
+            seen += 1
+            if seen == n:
+                return idx
+    return -1
+
+
+def _replace_prefix_from_suffix_messages(
+    *,
+    eos_token_id: int,
+    model_prefix_token_ids: list[int],
+    template_token_ids: list[int],
+    suffix_message_count: Optional[int],
+) -> Optional[list[int]]:
+    if suffix_message_count is None or not _qwen35_allow_prefix_fallback():
+        return None
+
+    template_cut_start = _find_nth_token_from_end(
+        template_token_ids, eos_token_id, suffix_message_count + 1
+    )
+    if template_cut_start < 0:
+        return None
+
+    model_cut_end = len(model_prefix_token_ids)
+    if model_prefix_token_ids and model_prefix_token_ids[-1] == eos_token_id:
+        model_cut_end -= 1
+
+    logger.warning(
+        "Qwen 3.5 vLLM suffix-message prefix repair: suffix_messages=%d, "
+        "template_cut_start=%d, lengths=(required_prefix:%d, template:%d, repaired:%d)",
+        suffix_message_count,
+        template_cut_start,
+        len(model_prefix_token_ids),
+        len(template_token_ids),
+        model_cut_end + len(template_token_ids[template_cut_start:]),
+    )
+    return (
+        model_prefix_token_ids[:model_cut_end] + template_token_ids[template_cut_start:]
+    )
+
+
+def _fallback_to_template_tokens(
+    *,
+    reason: str,
+    model_prefix_token_ids: list[int],
+    template_prefix_token_ids: list[int],
+    template_token_ids: list[int],
+) -> Optional[list[int]]:
+    if not _qwen35_allow_prefix_fallback():
+        return None
+    logger.warning(
+        "Qwen 3.5 vLLM monotonic-prefix fallback (%s): using normal chat "
+        "template tokens. lengths: model_prefix=%d, template_prefix=%d, template=%d",
+        reason,
+        len(model_prefix_token_ids),
+        len(template_prefix_token_ids),
+        len(template_token_ids),
+    )
+    return template_token_ids
+
 
 def _replace_prefix_tokens(
     tokenizer,
     model_prefix_token_ids: list[int],
     template_prefix_token_ids: list[int],
     template_token_ids: list[int],
+    suffix_message_count: Optional[int] = None,
 ) -> list[int]:
     """This is a subroutine used inside the vLLM Chat Completion server.
 
@@ -107,10 +193,36 @@ def _replace_prefix_tokens(
         if model_prefix_token_ids[-1] == eos_token_id:
             model_cut_end -= 1
 
-    # Assert here to prepare for the logic below
-    assert len(template_token_ids) > len(
-        template_prefix_token_ids
-    ), f"""Found possibly non-monotonically increasing trajectory!
+    if _first_token_mismatch(template_prefix_token_ids, template_token_ids) is not None:
+        repaired_token_ids = _replace_prefix_from_suffix_messages(
+            eos_token_id=eos_token_id,
+            model_prefix_token_ids=model_prefix_token_ids,
+            template_token_ids=template_token_ids,
+            suffix_message_count=suffix_message_count,
+        )
+        if repaired_token_ids is not None:
+            return repaired_token_ids
+
+    if len(template_token_ids) <= len(template_prefix_token_ids):
+        repaired_token_ids = _replace_prefix_from_suffix_messages(
+            eos_token_id=eos_token_id,
+            model_prefix_token_ids=model_prefix_token_ids,
+            template_token_ids=template_token_ids,
+            suffix_message_count=suffix_message_count,
+        )
+        if repaired_token_ids is not None:
+            return repaired_token_ids
+
+        fallback_token_ids = _fallback_to_template_tokens(
+            reason="template_has_no_suffix_after_prefix",
+            model_prefix_token_ids=model_prefix_token_ids,
+            template_prefix_token_ids=template_prefix_token_ids,
+            template_token_ids=template_token_ids,
+        )
+        if fallback_token_ids is not None:
+            return fallback_token_ids
+
+        raise ValueError(f"""Found possibly non-monotonically increasing trajectory!
 Template prefix token IDs (everything before the final assistant message): {template_prefix_token_ids}
 
 Template token IDs (everything that was sent to the model endpoint): {template_token_ids}
@@ -118,7 +230,7 @@ Template token IDs (everything that was sent to the model endpoint): {template_t
 Template prefix repr (detokenized): {repr(tokenizer.decode(template_prefix_token_ids))}
 
 Template repr (detokenized): {repr(tokenizer.decode(template_token_ids))}
-"""
+""")
 
     # We take everything starting with the EOS token ID.
     template_cut_start = -1
@@ -127,17 +239,24 @@ Template repr (detokenized): {repr(tokenizer.decode(template_token_ids))}
             template_cut_start = pos
             break
 
-    # This should never be the case, but
-    assert (
-        template_cut_start >= 0
-    ), f"""No EOS token ID found in the chat-templated messages!
+    if template_cut_start < 0:
+        fallback_token_ids = _fallback_to_template_tokens(
+            reason="template_prefix_has_no_eos",
+            model_prefix_token_ids=model_prefix_token_ids,
+            template_prefix_token_ids=template_prefix_token_ids,
+            template_token_ids=template_token_ids,
+        )
+        if fallback_token_ids is not None:
+            return fallback_token_ids
+
+        raise ValueError(f"""No EOS token ID found in the chat-templated messages!
 Template prefix token IDs (everything before the final assistant message): {template_prefix_token_ids}
 
 Template token IDs (everything that was sent to the model endpoint): {template_token_ids}
 
 Template prefix repr (detokenized): {repr(tokenizer.decode(template_prefix_token_ids))}
 
-Template repr (detokenized): {repr(tokenizer.decode(template_token_ids))}"""
+Template repr (detokenized): {repr(tokenizer.decode(template_token_ids))}""")
 
     return (
         model_prefix_token_ids[:model_cut_end] + template_token_ids[template_cut_start:]
@@ -425,10 +544,17 @@ class VllmAsyncGenerationWorker(BaseVllmGenerationWorker):
                 tool_dicts=None,
                 tool_parser=None,
             ):
-                # Materialize the message tool calls so we can deepcopy below.
+                # Materialize message fields so we can deepcopy below.
                 for message in messages:
                     if message.get("tool_calls"):
                         message["tool_calls"] = list(message["tool_calls"])
+                    if "content" in message:
+                        content = message["content"]
+                        if not isinstance(content, (list, str)):
+                            try:
+                                message["content"] = list(content)
+                            except Exception:
+                                message["content"] = []
 
                 # Deepcopy messages here since _preprocess_chat may be destructive.
                 messages_for_replace_prefix_tokens = deepcopy(messages)
@@ -443,6 +569,20 @@ class VllmAsyncGenerationWorker(BaseVllmGenerationWorker):
                     )
                     if actual_request_max_tokens is not None:
                         self._set_max_tokens(request, 1)
+
+                    truncate_prompt_tokens = self.cfg["vllm_cfg"].get(
+                        "truncate_prompt_tokens"
+                    )
+                    if (
+                        truncate_prompt_tokens is not None
+                        and hasattr(request, "truncate_prompt_tokens")
+                        and getattr(request, "truncate_prompt_tokens") is None
+                    ):
+                        request = request.model_copy(
+                            update={
+                                "truncate_prompt_tokens": int(truncate_prompt_tokens)
+                            }
+                        )
 
                 # res is (conversation, [engine_prompt])
                 try:
@@ -488,12 +628,18 @@ class VllmAsyncGenerationWorker(BaseVllmGenerationWorker):
                     messages_to_last_assistant_message = (
                         messages_for_replace_prefix_tokens
                     )
+                    suffix_message_count = None
                 else:
                     # Include the last assistant message itself.
                     messages_to_last_assistant_message = (
                         messages_for_replace_prefix_tokens[
                             : last_assistant_message_idx + 1
                         ]
+                    )
+                    suffix_message_count = (
+                        len(messages_for_replace_prefix_tokens)
+                        - last_assistant_message_idx
+                        - 1
                     )
 
                 # For the prefix token calculation, we need add_generation_prompt=False
@@ -527,6 +673,7 @@ class VllmAsyncGenerationWorker(BaseVllmGenerationWorker):
                     model_prefix_token_ids=request.required_prefix_token_ids,
                     template_prefix_token_ids=actual_corresponding_token_ids,
                     template_token_ids=engine_prompt["prompt_token_ids"],
+                    suffix_message_count=suffix_message_count,
                 )
 
                 engine_prompt["prompt_token_ids"] = final_prompt_token_ids

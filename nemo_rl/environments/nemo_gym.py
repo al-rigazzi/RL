@@ -12,8 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import os
 from pathlib import Path
-from typing import Any, Dict, List, TypedDict
+from typing import Any, Dict, List, NotRequired, Optional, TypedDict
 
 import aiohttp
 import ray
@@ -29,6 +30,81 @@ class NemoGymConfig(TypedDict):
     model_name: str
     base_urls: List[str]
     initial_global_config_dict: Dict[str, Any]
+    allow_noncontiguous_message_tokens: NotRequired[bool | None]
+    diagnose_noncontiguous_message_tokens: NotRequired[bool | None]
+    noncontiguous_message_diagnostic_window: NotRequired[int | None]
+
+
+def _bool_flag(value: Any, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _summarize_token_ids(token_ids: Any, limit: int = 32) -> str:
+    values = (
+        token_ids.tolist() if isinstance(token_ids, torch.Tensor) else list(token_ids)
+    )
+    length = len(values)
+    if length <= 2 * limit:
+        return f"len={length}, ids={values}"
+    return f"len={length}, head={values[:limit]}, tail={values[-limit:]}"
+
+
+def _first_token_mismatch(left: list[int], right: list[int]) -> Optional[int]:
+    compare_len = min(len(left), len(right))
+    for idx in range(compare_len):
+        if left[idx] != right[idx]:
+            return idx
+    if len(left) != len(right):
+        return compare_len
+    return None
+
+
+def _decode_token_ids(tokenizer: PreTrainedTokenizerBase, token_ids: Any) -> str:
+    values = (
+        token_ids.tolist() if isinstance(token_ids, torch.Tensor) else list(token_ids)
+    )
+    try:
+        return tokenizer.decode(
+            values,
+            skip_special_tokens=False,
+            clean_up_tokenization_spaces=False,
+        )
+    except TypeError:
+        return tokenizer.decode(values, skip_special_tokens=False)
+    except Exception as exc:
+        return f"<decode failed: {exc!r}>"
+
+
+def _noncontiguous_token_diagnostic(
+    tokenizer: PreTrainedTokenizerBase,
+    seen_token_ids: list[int],
+    prompt_token_ids: list[int],
+    mismatch_idx: Optional[int],
+    window: int,
+) -> str:
+    if mismatch_idx is None:
+        mismatch_idx = min(len(seen_token_ids), len(prompt_token_ids))
+
+    start = max(0, mismatch_idx - window)
+    end = min(
+        max(len(seen_token_ids), len(prompt_token_ids)), mismatch_idx + window + 1
+    )
+    seen_window = seen_token_ids[start : min(end, len(seen_token_ids))]
+    prompt_window = prompt_token_ids[start : min(end, len(prompt_token_ids))]
+    return "\n".join(
+        [
+            "Non-contiguous message token diagnostic:",
+            f"  mismatch_idx={mismatch_idx}, window=[{start}:{end}), seen_len={len(seen_token_ids)}, prompt_len={len(prompt_token_ids)}",
+            f"  seen_ids={seen_window}",
+            f"  prompt_ids={prompt_window}",
+            f"  seen_text={_decode_token_ids(tokenizer, seen_window)!r}",
+            f"  prompt_text={_decode_token_ids(tokenizer, prompt_window)!r}",
+        ]
+    )
 
 
 @ray.remote(max_restarts=-1, max_task_retries=-1)  # pragma: no cover
@@ -228,21 +304,70 @@ Depending on your data shape, you may want to change these values."""
             if "generation_token_ids" not in output_item_dict:
                 continue
 
-            assert (
-                seen_token_ids
-                == output_item_dict["prompt_token_ids"][: len(seen_token_ids)]
-            ), f"""Non-contiguous messages found! This may be a tokenization issue where certain tokens are combined when messages are concatenated, or it may be due to part of the chat history being truncated (like if super long history is truncated or if reasoning is stripped out).
-Seen token IDs: {seen_token_ids}
-Output prompt token IDs: {output_item_dict["prompt_token_ids"]}
+            prompt_token_ids = output_item_dict["prompt_token_ids"]
+            n_seen = len(seen_token_ids)
+            if seen_token_ids != prompt_token_ids[:n_seen]:
+                mismatch_idx = _first_token_mismatch(
+                    seen_token_ids, prompt_token_ids[:n_seen]
+                )
+                message = f"""Non-contiguous messages found! This may be a tokenization issue where certain tokens are combined when messages are concatenated, or it may be due to part of the chat history being truncated (like if super long history is truncated or if reasoning is stripped out).
+First mismatch index: {mismatch_idx}
+Seen token IDs summary: {_summarize_token_ids(seen_token_ids)}
+Output prompt token IDs summary: {_summarize_token_ids(prompt_token_ids)}
 """
+                allow_noncontiguous = self.cfg.get("allow_noncontiguous_message_tokens")
+                if allow_noncontiguous is None:
+                    allow_noncontiguous = os.environ.get(
+                        "NEMO_RL_ALLOW_NONCONTIGUOUS_MESSAGE_TOKENS"
+                    )
+                if not _bool_flag(allow_noncontiguous, default=False):
+                    raise AssertionError(message)
+
+                print(
+                    "WARNING: "
+                    + message.strip().replace("\n", " ")
+                    + " Collapsing this trajectory to the current turn.",
+                    flush=True,
+                )
+
+                diagnose_noncontiguous = self.cfg.get(
+                    "diagnose_noncontiguous_message_tokens"
+                )
+                if diagnose_noncontiguous is None:
+                    diagnose_noncontiguous = os.environ.get(
+                        "NEMO_RL_DIAGNOSE_NONCONTIGUOUS_MESSAGE_TOKENS"
+                    )
+                if _bool_flag(diagnose_noncontiguous, default=False):
+                    diagnostic_window = self.cfg.get(
+                        "noncontiguous_message_diagnostic_window"
+                    )
+                    if diagnostic_window is None:
+                        diagnostic_window = os.environ.get(
+                            "NEMO_RL_NONCONTIGUOUS_MESSAGE_DIAGNOSTIC_WINDOW", 48
+                        )
+                    try:
+                        diagnostic_window = int(diagnostic_window)
+                    except (TypeError, ValueError):
+                        diagnostic_window = 48
+                    print(
+                        _noncontiguous_token_diagnostic(
+                            tokenizer=tokenizer,
+                            seen_token_ids=seen_token_ids,
+                            prompt_token_ids=prompt_token_ids,
+                            mismatch_idx=mismatch_idx,
+                            window=max(0, diagnostic_window),
+                        ),
+                        flush=True,
+                    )
+
+                nemo_rl_message_log = []
+                seen_token_ids = []
 
             nemo_rl_message_log.append(
                 {
                     "role": "user",
                     "content": "",
-                    "token_ids": torch.tensor(
-                        output_item_dict["prompt_token_ids"][len(seen_token_ids) :]
-                    ),
+                    "token_ids": torch.tensor(prompt_token_ids[len(seen_token_ids) :]),
                 }
             )
             # Flag a dropped/unparseable tool call so GRPO can apply
@@ -310,7 +435,9 @@ Output prompt token IDs: {output_item_dict["prompt_token_ids"]}
             fallback_token = (
                 tokenizer.pad_token_id
                 if tokenizer.pad_token_id is not None
-                else (tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 0)
+                else (
+                    tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 0
+                )
             )
             print(
                 "  [nemo_gym] WARNING: returned no generation data for a rollout; "

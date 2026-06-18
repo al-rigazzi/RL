@@ -39,6 +39,10 @@ class VllmSpecificArgs(TypedDict):
     # Miscellaneous top level vLLM HTTP server arguments.
     # A filepath that can be imported to register a vLLM tool parser
     tool_parser_plugin: NotRequired[str]
+    # Optional default for OpenAI chat request truncate_prompt_tokens.
+    truncate_prompt_tokens: NotRequired[int | None]
+    # Extra environment variables propagated to vLLM workers.
+    env_vars: NotRequired[dict[str, str]]
 
 
 class VllmConfig(GenerationConfig):
