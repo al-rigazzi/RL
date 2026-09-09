@@ -2500,6 +2500,27 @@ class TestAsyncTrajectoryCollector:
         assert collector._max_trajectory_age_steps == 2
         assert collector._calculate_target_weights(5) == [6, 7]
 
+    def test_collector_grpo_window_ramp_preserves_inflight_target(self):
+        collector = self.create_local_collector()
+
+        collector.set_generation_window(
+            weight_version=0,
+            generation_lead_steps=1,
+            max_trajectory_age_steps=4,
+        )
+        assert collector._calculate_target_weights(0) == [0, 1]
+
+        collector._generating_targets.add(1)
+        collector.set_generation_window(
+            weight_version=1,
+            generation_lead_steps=4,
+            max_trajectory_age_steps=4,
+        )
+
+        assert collector._calculate_target_weights(1) == [2, 3, 4, 5]
+        assert collector._generating_targets == {1}
+        assert collector._max_trajectory_age_steps == 4
+
     def test_collector_rejects_generation_lead_above_validity_age(self):
         collector = self.create_local_collector()
 

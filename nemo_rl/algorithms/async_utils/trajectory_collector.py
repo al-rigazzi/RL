@@ -381,7 +381,7 @@ class AsyncTrajectoryCollector:
         generation_lead_steps: int,
         max_trajectory_age_steps: int,
     ) -> None:
-        """Update the PPO generation version, lead, and buffer-validity age."""
+        """Update the generation version, lead, and buffer-validity age."""
         if generation_lead_steps < 1:
             raise ValueError("generation_lead_steps must be at least 1")
         if max_trajectory_age_steps < generation_lead_steps:

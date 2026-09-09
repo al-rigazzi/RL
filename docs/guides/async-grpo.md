@@ -41,6 +41,7 @@ grpo:
   async_grpo:
     enabled: true
     max_trajectory_age_steps: 1  # Maximum age, in training steps, for trajectories
+    initial_generation_lead_steps: null  # Optional smaller startup lookahead
     max_generation_failures: 0  # Consecutive worker failures to tolerate
     in_flight_weight_updates: false  # Enable for faster weight synchronization
     recompute_kv_cache_after_weight_updates: false # Invalidates kv cache after weight-updates
@@ -70,6 +71,7 @@ grpo:
   async_grpo:
     enabled: true
     max_trajectory_age_steps: 1
+    initial_generation_lead_steps: null  # Optional smaller startup lookahead
     max_generation_failures: 0  # Consecutive worker failures to tolerate
     in_flight_weight_updates: false  # Enable for faster weight synchronization
     recompute_kv_cache_after_weight_updates: false # Invalidates kv cache after weight-updates
@@ -129,6 +131,14 @@ Async GRPO uses a weight versioning system:
 Example with `max_trajectory_age_steps: 1`:
 - Trajectory generated with weights v10 can be used for training steps v10 or v11
 - At training step v12, trajectories from v10 are too old and discarded
+
+`initial_generation_lead_steps` can independently limit the generation target
+frontier until the first policy update after collector startup. A lead of `1`
+admits the current target and one future target at startup; after the first
+update, the collector restores the full lead from `max_trajectory_age_steps`.
+This applies on a fresh run and after process restart. It changes startup
+admission only: trajectory validity and replay-buffer sizing continue to use
+`max_trajectory_age_steps`. The default `null` preserves the existing behavior.
 
 ### Coordination Flow
 
@@ -219,11 +229,13 @@ If no `replay_buffer.pt` file is found in the latest checkpoint directory, train
 
 2. **Age Limits**: Start with `max_trajectory_age_steps: 1` and increase if needed for higher throughput
 
-3. **Resource Allocation**: Ensure sufficient GPU memory for both the training and generation clusters
+3. **Initial Generation Lead**: In high-latency environments, set `initial_generation_lead_steps` below `max_trajectory_age_steps` to limit the cold-start burst. The value must be at least 1 and no greater than the maximum trajectory age.
 
-4. **In-Flight Weight Updates**: Enable `in_flight_weight_updates: true` to refit without waiting for the longest in-flight generation to finish. Except for managed Dynamo, the collector requests a generation pause and resume from every async backend around the weight transfer. Async vLLM implements this contract while preserving request state. A backend that does not implement the hook emits a warning once per backend type per process and refits without a collector-side pause or drain; SGLang is in this group today and instead relies on the pause its own weight synchronizer performs around the transfer. Managed Dynamo always drains active trajectories before refit. vLLM requires `async_engine: true`; the Megatron backend is always async-engine.
+4. **Resource Allocation**: Ensure sufficient GPU memory for both the training and generation clusters
 
-5. **Recompute KV Cache After Weight Updates**: Set `recompute_kv_cache_after_weight_updates: true` to invalidate reusable KV/prefix caches when weights change. On the native async vLLM in-flight path, caches are cleared while generation is paused, so preserved requests recompute their KV after resuming. Other refit paths keep their existing post-update invalidation behavior. When false, in-flight requests retain their pre-update KV cache. On the Megatron generation backend, this must agree with `policy.generation.mcore_generation_config.kv_cache_management_mode`; setup errors on a mismatch.
+5. **In-Flight Weight Updates**: Enable `in_flight_weight_updates: true` to refit without waiting for the longest in-flight generation to finish. Except for managed Dynamo, the collector requests a generation pause and resume from every async backend around the weight transfer. Async vLLM implements this contract while preserving request state. A backend that does not implement the hook emits a warning once per backend type per process and refits without a collector-side pause or drain; SGLang is in this group today and instead relies on the pause its own weight synchronizer performs around the transfer. Managed Dynamo always drains active trajectories before refit. vLLM requires `async_engine: true`; the Megatron backend is always async-engine.
+
+6. **Recompute KV Cache After Weight Updates**: Set `recompute_kv_cache_after_weight_updates: true` to invalidate reusable KV/prefix caches when weights change. On the native async vLLM in-flight path, caches are cleared while generation is paused, so preserved requests recompute their KV after resuming. Other refit paths keep their existing post-update invalidation behavior. When false, in-flight requests retain their pre-update KV cache. On the Megatron generation backend, this must agree with `policy.generation.mcore_generation_config.kv_cache_management_mode`; setup errors on a mismatch.
 
 ## Why Importance Sampling Correction Is Required for Async
 

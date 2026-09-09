@@ -255,6 +255,10 @@ class AsyncGRPOConfig(BaseModel, extra="allow"):
     # async replay buffer. Trajectories older than this are excluded during
     # sampling; buffer sizing also scales with this value.
     max_trajectory_age_steps: int = 1
+    # Optional smaller generation lead used until the first policy update after
+    # collector startup. ``None`` preserves the legacy behavior of using
+    # ``max_trajectory_age_steps`` immediately.
+    initial_generation_lead_steps: int | None = Field(default=None, ge=1)
     # Generation-worker failures tolerated before the AsyncTrajectoryCollector
     # aborts the run. A successful batch worker resets the count.
     # 0 makes the very first worker exception fatal.
@@ -264,6 +268,18 @@ class AsyncGRPOConfig(BaseModel, extra="allow"):
     in_flight_weight_updates: bool = False
     # Recomputes the KV cache after weight updates.
     recompute_kv_cache_after_weight_updates: bool = False
+
+    @model_validator(mode="after")
+    def _validate_initial_generation_lead_steps(self) -> "AsyncGRPOConfig":
+        if (
+            self.initial_generation_lead_steps is not None
+            and self.initial_generation_lead_steps > self.max_trajectory_age_steps
+        ):
+            raise ValueError(
+                "initial_generation_lead_steps must be less than or equal to "
+                "max_trajectory_age_steps"
+            )
+        return self
 
 
 class RewardPenaltyTokenIdsConfig(BaseModel, extra="allow"):
@@ -4481,6 +4497,9 @@ def async_grpo_train(
         "Importance sampling correction must be enabled for async GRPO for good convergence due to off-policy samples!"
     )
     max_generation_failures = master_config.grpo.async_grpo.max_generation_failures
+    initial_generation_lead_steps = (
+        master_config.grpo.async_grpo.initial_generation_lead_steps
+    )
 
     if router_replay_enabled(master_config.policy) and (
         master_config.data_plane or {}
@@ -4709,6 +4728,37 @@ def async_grpo_train(
         **collector_start_kwargs,
     )
 
+    generation_window_ramped_up = initial_generation_lead_steps is None
+
+    def _set_collector_generation_version(
+        version: int, *, collector_startup: bool = False
+    ) -> None:
+        """Set the collector version and perform the optional one-time ramp."""
+        nonlocal generation_window_ramped_up
+
+        if collector_startup and initial_generation_lead_steps is not None:
+            ray.get(
+                trajectory_collector.set_generation_window.remote(
+                    weight_version=version,
+                    generation_lead_steps=initial_generation_lead_steps,
+                    max_trajectory_age_steps=max_trajectory_age_steps,
+                )
+            )
+            return
+
+        if not generation_window_ramped_up:
+            ray.get(
+                trajectory_collector.set_generation_window.remote(
+                    weight_version=version,
+                    generation_lead_steps=max_trajectory_age_steps,
+                    max_trajectory_age_steps=max_trajectory_age_steps,
+                )
+            )
+            generation_window_ramped_up = True
+            return
+
+        ray.get(trajectory_collector.set_weight_version.remote(version))
+
     def _flush_collector_telemetry() -> None:
         """Export the collector's buffered spans before the actor is reaped.
 
@@ -4731,6 +4781,7 @@ def async_grpo_train(
     print(
         f"🚀 Starting async GRPO training with buffer_size={optimal_buffer_size}, "
         f"max_age={max_trajectory_age_steps} steps, "
+        f"initial_generation_lead={initial_generation_lead_steps}, "
         f"max_generation_failures={max_generation_failures}"
     )
 
@@ -4768,7 +4819,7 @@ def async_grpo_train(
     # Generation must hold the policy's real weights before any backend starts
     # collecting. In particular, vLLM and Dynamo start with dummy weights when
     # the first refit supplies model parameters.
-    ray.get(trajectory_collector.set_weight_version.remote(weight_version))
+    _set_collector_generation_version(weight_version, collector_startup=True)
     trajectory_collector.start_collection.remote(CyclingDataLoader(dataloader))
     print("📦 Started continuous background trajectory collection")
 
@@ -5404,9 +5455,7 @@ def async_grpo_train(
                         policy.offload_before_refit()
                     POLICY_GENERATION_STALE = False
                     weight_version += 1
-                    ray.get(
-                        trajectory_collector.set_weight_version.remote(weight_version)
-                    )
+                    _set_collector_generation_version(weight_version)
                 else:
                     # A context manager rather than start/stop, so the timer is
                     # stopped and the span closed even if the refit raises.
@@ -5441,11 +5490,7 @@ def async_grpo_train(
 
                             # Update weight version before resuming trajectory collection so that all trajectories are updated with the new correct weight version
                             weight_version += 1
-                            ray.get(
-                                trajectory_collector.set_weight_version.remote(
-                                    weight_version
-                                )
-                            )
+                            _set_collector_generation_version(weight_version)
                             ray.get(trajectory_collector.resume_after_refit.remote())
 
                 # Clear logger metrics after each refit (weight sync), starting a new logging cycle

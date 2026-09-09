@@ -399,6 +399,7 @@ def mock_grpo_components():
                 async_grpo=AsyncGRPOConfig.model_construct(
                     enabled=False,
                     max_trajectory_age_steps=1,
+                    initial_generation_lead_steps=None,
                     max_generation_failures=0,
                 ),
                 seq_logprob_error_threshold=None,
@@ -521,6 +522,7 @@ def test_grpo_config_nested_defaults_are_populated():
     assert isinstance(first.reward_shaping, RewardShapingConfig)
     assert isinstance(first.reward_scaling, RewardScalingConfig)
     assert first.async_grpo.enabled is False
+    assert first.async_grpo.initial_generation_lead_steps is None
     assert first.async_grpo.max_generation_failures == 0
     assert first.adv_estimator.use_leave_one_out_baseline is True
     assert first.adv_estimator.normalize_rewards is True
@@ -529,6 +531,28 @@ def test_grpo_config_nested_defaults_are_populated():
     assert first.adv_estimator is not second.adv_estimator
     assert first.reward_shaping is not second.reward_shaping
     assert first.reward_scaling is not second.reward_scaling
+
+
+def test_async_grpo_initial_generation_lead_validation():
+    assert (
+        AsyncGRPOConfig(
+            max_trajectory_age_steps=4,
+            initial_generation_lead_steps=1,
+        ).initial_generation_lead_steps
+        == 1
+    )
+
+    with pytest.raises(ValueError, match="greater than or equal to 1"):
+        AsyncGRPOConfig(
+            max_trajectory_age_steps=4,
+            initial_generation_lead_steps=0,
+        )
+
+    with pytest.raises(ValueError, match="less than or equal"):
+        AsyncGRPOConfig(
+            max_trajectory_age_steps=4,
+            initial_generation_lead_steps=5,
+        )
 
 
 def _mock_seq_logprob_error_result() -> dict[str, object]:
@@ -1094,6 +1118,26 @@ class StubAsyncTrajectoryCollector:
     def set_weight_version(self):
         """Set weight version - returns a remote-callable mock"""
         return self._remote_method("set_weight_version")
+
+    @property
+    def set_generation_window(self):
+        """Set generation window - returns a remote-callable mock."""
+        mock = MagicMock()
+
+        def remote(*, weight_version, generation_lead_steps, max_trajectory_age_steps):
+            if self._events is not None:
+                self._events.append(
+                    (
+                        "set_generation_window",
+                        weight_version,
+                        generation_lead_steps,
+                        max_trajectory_age_steps,
+                    )
+                )
+            return MagicMock()
+
+        mock.remote = MagicMock(side_effect=remote)
+        return mock
 
     @property
     def pause(self):
@@ -1918,6 +1962,59 @@ def test_initial_refit_completes_before_async_collection_starts(
         )
 
     assert events[:3] == ["refit", "set_weight_version", "start_collection"]
+
+
+@pytest.mark.parametrize("backend", ["dynamo", "vllm"])
+def test_async_grpo_ramps_generation_window_after_first_policy_update(
+    mock_grpo_components,
+    backend,
+) -> None:
+    master_config = mock_grpo_components["master_config"]
+    master_config.policy["generation"]["backend"] = backend
+    master_config.policy["generation"]["colocated"]["enabled"] = False
+    master_config.grpo.async_grpo.max_trajectory_age_steps = 4
+    master_config.grpo.async_grpo.initial_generation_lead_steps = 1
+    master_config.grpo.max_num_steps = 1
+    master_config.grpo.val_period = 0
+    master_config.grpo.val_at_start = False
+    master_config.grpo.val_at_end = False
+    mock_batch = next(iter(mock_grpo_components["train_dataloader"]))
+    events = []
+
+    def record_refit(*args, **kwargs):
+        events.append("refit")
+
+    with mock_async_grpo_infrastructure(
+        mock_batch,
+        {"mean_gen_tokens_per_sample": 2.0},
+        collector_events=events,
+        refit_side_effect=record_refit,
+    ):
+        async_grpo_train(
+            mock_grpo_components["policy"],
+            _mock_policy_generation(),
+            mock_grpo_components["train_dataloader"],
+            mock_grpo_components["val_dataloader"],
+            mock_grpo_components["tokenizer"],
+            mock_grpo_components["loss_fn"],
+            mock_grpo_components["task_to_env"],
+            mock_grpo_components["val_task_to_env"],
+            mock_grpo_components["logger"],
+            mock_grpo_components["checkpointer"],
+            _initial_grpo_save_state(),
+            master_config,
+            max_trajectory_age_steps=4,
+        )
+
+    assert events[:3] == [
+        "refit",
+        ("set_generation_window", 0, 1, 4),
+        "start_collection",
+    ]
+    assert ("set_generation_window", 1, 4, 4) in events
+    assert events.index(("set_generation_window", 1, 4, 4)) < events.index(
+        "resume_after_refit"
+    )
 
 
 def test_async_grpo_awaits_resume_after_refit_failure(mock_grpo_components) -> None:
